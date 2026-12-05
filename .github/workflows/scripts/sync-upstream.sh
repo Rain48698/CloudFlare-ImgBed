@@ -17,6 +17,7 @@ UPSTREAM_REPO="${UPSTREAM_REPO:-MarSeventh/CloudFlare-ImgBed}"
 UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-main}"
 TARGET_BRANCH="${TARGET_BRANCH:-main}"
 API_URL="${GITHUB_API_URL:-https://api.github.com}"
+UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/${UPSTREAM_REPO}.git}"
 TARGET_REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
 WORKFLOW_DIR=".github/workflows"
 
@@ -90,6 +91,7 @@ resolve_workflow_conflicts_as_ours() {
         git rm -q -f -- "$file"
       fi
       git add -- "$file"
+      printf '%s\n' "$file" >> "${DROPPED_FILE:?}"
       echo "[info] kept fork copy of workflow file: $file"
     else
       echo "::error::Unresolved merge conflict outside ${WORKFLOW_DIR}: $file" >&2
@@ -116,18 +118,19 @@ restore_fork_workflow_files() {
 report_dropped_workflow_files() {
   local count
   [[ -s "${DROPPED_FILE:-}" ]] || return 0
+  sort -u "$DROPPED_FILE" -o "$DROPPED_FILE"
   count="$(wc -l < "$DROPPED_FILE" | tr -d ' ')"
   append_summary_warning
-  summary "- ⚠️ 保留了本仓库的 workflow 文件 / kept fork workflow files: ${count} 个"
+  summary "- 保留了本仓库版本 / kept fork versions: ${count} 个文件"
   while IFS= read -r file; do summary "  - \`${file}\`"; done < "$DROPPED_FILE"
-  echo "::warning::${count} upstream workflow file change(s) were skipped because no SYNC_TOKEN secret is configured. Add a PAT with the 'workflow' scope as SYNC_TOKEN to sync them."
+  echo "::warning::${count} upstream workflow file change(s) were not applied (kept the fork's copy). Configure a PAT with the 'workflow' scope as SYNC_TOKEN to allow syncing upstream workflow files."
 }
 
 append_summary_warning() {
   summary ""
-  summary "### ⚠️ 上游 workflow 文件未同步 / Upstream workflow files were not synced"
-  summary "未配置 \`SYNC_TOKEN\` 时，GitHub Actions 的 \`GITHUB_TOKEN\` 无权更新 \`.github/workflows/\` 下的文件，因此本次保留了本仓库的版本，其余上游变更均已同步。"
-  summary "Without the \`SYNC_TOKEN\` secret, \`GITHUB_TOKEN\` cannot update files under \`.github/workflows/\`, so this fork's versions were kept while everything else was synced."
+  summary "### ⚠️ 有 workflow 文件保留了本仓库版本 / Some upstream workflow files were not applied"
+  summary "\`GITHUB_TOKEN\` 无权更新 \`.github/workflows/\` 下的文件。未配置 \`SYNC_TOKEN\` 时这些文件全部保留本仓库版本；配置后仅在内容冲突时保留本仓库版本。其余上游变更已正常同步。"
+  summary "\`GITHUB_TOKEN\` cannot update files under \`.github/workflows/\`. Without the \`SYNC_TOKEN\` secret those files keep this fork's versions; with it, only conflicting files keep the fork copy. Everything else is synced normally."
 }
 
 git_fallback_sync() {
@@ -139,7 +142,7 @@ git_fallback_sync() {
   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
   git remote remove sync-upstream >/dev/null 2>&1 || true
-  git remote add sync-upstream "https://github.com/${UPSTREAM_REPO}.git"
+  git remote add sync-upstream "$UPSTREAM_URL"
   git fetch --no-tags sync-upstream \
     "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/sync-upstream/${UPSTREAM_BRANCH}"
 
@@ -171,7 +174,7 @@ git_fallback_sync() {
 
   MERGE_TYPE="merge"
 
-  remote_url="https://x-access-token:${push_token}@github.com/${TARGET_REPO}.git"
+  remote_url="${SYNC_PUSH_URL:-https://x-access-token:${push_token}@github.com/${TARGET_REPO}.git}"
   push_log="$(mktemp)"
   if ! git push --no-verify "$remote_url" "HEAD:refs/heads/${TARGET_BRANCH}" >"$push_log" 2>&1; then
     cat "$push_log" >&2
