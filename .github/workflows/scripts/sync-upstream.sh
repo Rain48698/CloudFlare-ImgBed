@@ -20,6 +20,7 @@ API_URL="${GITHUB_API_URL:-https://api.github.com}"
 UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/${UPSTREAM_REPO}.git}"
 TARGET_REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
 WORKFLOW_DIR=".github/workflows"
+WORKFLOW_GLOBS=(".github/workflows/*.yml" ".github/workflows/*.yaml")
 
 MERGE_TYPE="none"
 SYNCED="false"
@@ -29,6 +30,10 @@ set_output() {
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
   fi
+}
+
+is_workflow_definition() {
+  [[ "$1" =~ ^\.github/workflows/[^/]+\.ya?ml$ ]]
 }
 
 summary() {
@@ -84,7 +89,7 @@ resolve_workflow_conflicts_as_ours() {
 
   while IFS= read -r file; do
     [[ -n "$file" ]] || continue
-    if [[ "$file" == "$WORKFLOW_DIR/"* ]]; then
+    if is_workflow_definition "$file"; then
       if git cat-file -e "HEAD:$file" 2>/dev/null; then
         git checkout --ours -- "$file"
       else
@@ -94,7 +99,7 @@ resolve_workflow_conflicts_as_ours() {
       printf '%s\n' "$file" >> "${DROPPED_FILE:?}"
       echo "[info] kept fork copy of workflow file: $file"
     else
-      echo "::error::Unresolved merge conflict outside ${WORKFLOW_DIR}: $file" >&2
+      echo "::error::Unresolved merge conflict outside workflow definitions: $file" >&2
       git merge --abort >/dev/null 2>&1 || true
       return 1
     fi
@@ -103,7 +108,7 @@ resolve_workflow_conflicts_as_ours() {
 
 restore_fork_workflow_files() {
   local base="$1" file
-  git diff --name-only "$base" HEAD -- "$WORKFLOW_DIR" | sort -u | while IFS= read -r file; do
+  git diff --name-only "$base" HEAD -- "${WORKFLOW_GLOBS[@]}" | sort -u | while IFS= read -r file; do
     [[ -n "$file" ]] || continue
     if git cat-file -e "${base}:${file}" 2>/dev/null; then
       git checkout "$base" -- "$file"
@@ -129,8 +134,8 @@ report_dropped_workflow_files() {
 append_summary_warning() {
   summary ""
   summary "### ⚠️ 有 workflow 文件保留了本仓库版本 / Some upstream workflow files were not applied"
-  summary "\`GITHUB_TOKEN\` 无权更新 \`.github/workflows/\` 下的文件。未配置 \`SYNC_TOKEN\` 时这些文件全部保留本仓库版本；配置后仅在内容冲突时保留本仓库版本。其余上游变更已正常同步。"
-  summary "\`GITHUB_TOKEN\` cannot update files under \`.github/workflows/\`. Without the \`SYNC_TOKEN\` secret those files keep this fork's versions; with it, only conflicting files keep the fork copy. Everything else is synced normally."
+  summary "\`GITHUB_TOKEN\` 无权更新 \`.github/workflows/*.yml\` 工作流定义。未配置 \`SYNC_TOKEN\` 时这些文件保留本仓库版本（脚本、测试等其余文件正常同步）；配置后仅在内容冲突时保留本仓库版本。"
+  summary "\`GITHUB_TOKEN\` cannot update \`.github/workflows/*.yml\` workflow definitions. Without the \`SYNC_TOKEN\` secret those files keep this fork's versions (scripts, tests and everything else still sync); with it, only conflicting files keep the fork copy."
 }
 
 git_fallback_sync() {
