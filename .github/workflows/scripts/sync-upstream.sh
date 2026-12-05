@@ -22,6 +22,7 @@ WORKFLOW_DIR=".github/workflows"
 
 MERGE_TYPE="none"
 SYNCED="false"
+DROPPED_FILE="$(mktemp)"
 
 set_output() {
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
@@ -107,8 +108,26 @@ restore_fork_workflow_files() {
     else
       git rm -q -f -- "$file" 2>/dev/null || true
     fi
+    printf '%s\n' "$file" >> "${DROPPED_FILE:?}"
     echo "[info] dropped upstream change to workflow file (no SYNC_TOKEN): $file"
   done
+}
+
+report_dropped_workflow_files() {
+  local count
+  [[ -s "${DROPPED_FILE:-}" ]] || return 0
+  count="$(wc -l < "$DROPPED_FILE" | tr -d ' ')"
+  append_summary_warning
+  summary "- ⚠️ 保留了本仓库的 workflow 文件 / kept fork workflow files: ${count} 个"
+  while IFS= read -r file; do summary "  - \`${file}\`"; done < "$DROPPED_FILE"
+  echo "::warning::${count} upstream workflow file change(s) were skipped because no SYNC_TOKEN secret is configured. Add a PAT with the 'workflow' scope as SYNC_TOKEN to sync them."
+}
+
+append_summary_warning() {
+  summary ""
+  summary "### ⚠️ 上游 workflow 文件未同步 / Upstream workflow files were not synced"
+  summary "未配置 \`SYNC_TOKEN\` 时，GitHub Actions 的 \`GITHUB_TOKEN\` 无权更新 \`.github/workflows/\` 下的文件，因此本次保留了本仓库的版本，其余上游变更均已同步。"
+  summary "Without the \`SYNC_TOKEN\` secret, \`GITHUB_TOKEN\` cannot update files under \`.github/workflows/\`, so this fork's versions were kept while everything else was synced."
 }
 
 git_fallback_sync() {
@@ -141,6 +160,7 @@ git_fallback_sync() {
     if ! git diff --cached --quiet; then
       git commit -q --no-verify --amend --no-edit
     fi
+    report_dropped_workflow_files
   fi
 
   if [[ "$(git rev-parse HEAD)" == "$premerge" ]]; then
@@ -149,9 +169,7 @@ git_fallback_sync() {
     finish "git (nothing to apply)"
   fi
 
-  if git merge-base --is-ancestor "$premerge" HEAD; then
-    MERGE_TYPE="${MERGE_TYPE/none/merge}"
-  fi
+  MERGE_TYPE="merge"
 
   remote_url="https://x-access-token:${push_token}@github.com/${TARGET_REPO}.git"
   push_log="$(mktemp)"
