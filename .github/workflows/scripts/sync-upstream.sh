@@ -22,7 +22,7 @@ API_URL="${GITHUB_API_URL:-https://api.github.com}"
 UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/${UPSTREAM_REPO}.git}"
 TARGET_REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
 WORKFLOW_DIR=".github/workflows"
-WORKFLOW_GLOBS=(".github/workflows/*.yml" ".github/workflows/*.yaml")
+WORKFLOW_GLOBS=(".github/workflows")
 
 MERGE_TYPE="none"
 SYNCED="false"
@@ -35,7 +35,7 @@ set_output() {
 }
 
 is_workflow_definition() {
-  [[ "$1" =~ ^\.github/workflows/[^/]+\.ya?ml$ ]]
+  [[ "$1" =~ ^\.github/workflows/ ]]
 }
 
 summary() {
