@@ -3,14 +3,19 @@
  * 负责从当前渠道配置解析读取、删除、移动等操作需要的真实凭据
  */
 import { findConfiguredChannel, loadChannelConfig } from './channelConfig.js';
+import { hfBucketAsS3 } from '../storage/storageRouting.js';
 import { normalizeWebDAVHeaders } from '../storage/webdavAPI.js';
 
 /* ========== 主要函数 ========== */
 
 // 解析 S3 渠道凭据，并保留文件对象 key
-export async function resolveS3Credentials(db, env, metadata = {}) {
-  const channel = await loadConfiguredChannel(db, env, 's3', metadata);
-  if (channel) {
+export async function resolveS3Credentials(db, env, metadata = {}, batch) {
+  const hf = metadata.Channel === 'HuggingFace';
+  const channel = await loadConfiguredChannel(db, env, hf ? 'huggingface' : 's3', metadata, batch);
+  if (hf && channel?.storageType === 'bucket') {
+    return { source: 'config', ...hfBucketAsS3(channel), key: metadata.S3FileKey };
+  }
+  if (!hf && channel) {
     return {
       source: 'config',
       endpoint: channel.endpoint,
@@ -60,8 +65,8 @@ export async function resolveTelegramCredentials(db, env, metadata = {}) {
 }
 
 // 解析 Discord 渠道凭据，并保留消息 ID
-export async function resolveDiscordCredentials(db, env, metadata = {}) {
-  const channel = await loadConfiguredChannel(db, env, 'discord', metadata);
+export async function resolveDiscordCredentials(db, env, metadata = {}, batch) {
+  const channel = await loadConfiguredChannel(db, env, 'discord', metadata, batch);
   if (channel) {
     return {
       source: 'config',
@@ -81,8 +86,8 @@ export async function resolveDiscordCredentials(db, env, metadata = {}) {
 }
 
 // 解析 HuggingFace 渠道凭据，并保留仓库内文件路径
-export async function resolveHuggingFaceCredentials(db, env, metadata = {}) {
-  const channel = await loadConfiguredChannel(db, env, 'huggingface', metadata);
+export async function resolveHuggingFaceCredentials(db, env, metadata = {}, batch) {
+  const channel = await loadConfiguredChannel(db, env, 'huggingface', metadata, batch);
   if (channel) {
     return {
       source: 'config',
@@ -102,8 +107,8 @@ export async function resolveHuggingFaceCredentials(db, env, metadata = {}) {
 }
 
 // 解析 WebDAV 渠道凭据，并规范化自定义请求头
-export async function resolveWebDAVCredentials(db, env, metadata = {}) {
-  const channel = await loadConfiguredChannel(db, env, 'webdav', metadata);
+export async function resolveWebDAVCredentials(db, env, metadata = {}, batch) {
+  const channel = await loadConfiguredChannel(db, env, 'webdav', metadata, batch);
   if (channel) {
     return {
       source: 'config',
@@ -131,8 +136,10 @@ export async function resolveWebDAVCredentials(db, env, metadata = {}) {
 /* ========== 关键函数 ========== */
 
 // 统一加载上传配置并定位 metadata 对应渠道
-async function loadConfiguredChannel(db, env, groupName, metadata = {}) {
-  const uploadConfig = await loadChannelConfig(db, env, `${groupName} credentials`);
+async function loadConfiguredChannel(db, env, groupName, metadata = {}, batch = {}) {
+  // 同一批文件共享一次配置读取，各自按渠道名称和历史信息匹配凭据。
+  batch.uploadConfig ??= loadChannelConfig(db, env, `${groupName} credentials`, batch.strict);
+  const uploadConfig = await batch.uploadConfig;
   return findConfiguredChannel(uploadConfig, groupName, metadata);
 }
 

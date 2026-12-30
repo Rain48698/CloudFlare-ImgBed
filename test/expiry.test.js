@@ -1,3 +1,4 @@
+import { buildExpiryMarkerKey, EXPIRY_MARKER_PREFIX } from '../functions/utils/database/kv/expiry.js';
 import assert from 'node:assert/strict';
 import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
 import { createContext } from './helpers/context.js';
@@ -73,6 +74,7 @@ describe('file expiry', () => {
     describe('user configuration', () => {
         async function userConfig(fileExpiry) {
             const route = await loadFunction('functions/api/userConfig.js', {
+                checkDatabaseConfig: () => ({ capabilities: { indexRebuild: true } }),
                 fetchPageConfig: async () => ({ config: [] }),
                 fetchUploadConfig: async () => ({ fileExpiry }),
             });
@@ -130,7 +132,7 @@ describe('file expiry', () => {
                 fetchPageConfig: async () => ({ config: [] }),
                 fetchUploadConfig: async () => ({ huggingface: { channels: [{ name: 'hf', token: 't', repo: 'owner/repo' }] } }),
                 getDatabase: () => memoryDatabase(),
-                moderateContent: async () => 'None', endUpload: async () => {}, getUploadIp: () => '', getIPAddress: async () => '',
+                getUploadIp: () => null, isBlockedUploadIp: async () => false,
                 sanitizeUploadFolder: value => value,
                 createResponse: (body, init) => new Response(body, init),
                 checkUploadFormat: (await loadFunction('functions/upload/uploadTools.js')).checkUploadFormat,
@@ -173,14 +175,58 @@ describe('file expiry', () => {
             return route.onRequest(createContext(`https://test/file/${id}`, { method, headers, env, params: { path: id } }));
         }
 
-        it('serves expiring files with private caching limited to the remaining validity', async () => {
+        it('purges Pages file variants and access settings under the custom domain', async () => {
+            const requests = [];
+            const cache = await loadFunction('functions/utils/purgeCache.js', {
+                getDatabase: () => db,
+                getOthersConfig: async () => ({ cloudflareApiToken: {
+                    CF_ZONE_ID: 'zone', CF_EMAIL: 'test@example.com', CF_API_KEY: 'test',
+                } }),
+            }, {
+                fetch: async (url, options) => {
+                    requests.push(JSON.parse(options.body));
+                    return Response.json({ success: true });
+                },
+            });
+            await cache.purgeCFCache({}, 'https://img.test', ['folder/图.png', 'a#b.png']);
+            await cache.purgeFileAccessCache({}, 'img.test');
+            assert.deepEqual(requests, [
+                { prefixes: ['img.test/file/folder/%E5%9B%BE.png', 'img.test/file/a%23b.png'] },
+                { prefixes: ['img.test/file/'] },
+            ]);
+        });
+
+        it('does not serve a missing KV record or a file that expired during a storage read', async () => {
+            assert.equal((await request('missing.png')).status, 404);
+            const now = Date.now;
+            const started = now();
+            await db.put('slow.png', '', { metadata: { Channel: 'CloudflareR2', ExpiresAt: started + 60000 } });
+            const env = r2Env();
+            const get = env.img_r2.get;
+            env.img_r2.get = async id => {
+                Date.now = () => started + 60001;
+                return get(id);
+            };
+            try {
+                const response = await request('slow.png', { env });
+                assert.equal(response.status, 404);
+                assert.equal(response.headers.get('Cache-Control'), 'no-store');
+            } finally {
+                Date.now = now;
+            }
+        });
+
+        it('caps shared caching by both file lifetime and the normal public TTL', async () => {
             await db.put('soon.png', '', { metadata: { Channel: 'CloudflareR2', FileType: 'image/png', ExpiresAt: Date.now() + 120 * 1000 } });
             const response = await request('soon.png');
             assert.equal(response.status, 200);
             const cacheControl = response.headers.get('Cache-Control');
-            assert.match(cacheControl, /^private, max-age=\d+$/);
+            assert.match(cacheControl, /^public, max-age=\d+, must-revalidate$/);
             const maxAge = Number(/max-age=(\d+)/.exec(cacheControl)[1]);
             assert.ok(maxAge > 100 && maxAge <= 120, cacheControl);
+            assert.equal(helpers.capCacheControl(fileTools.FILE_CACHE_CONTROL.PUBLIC, NOW + 60 * DAY, NOW),
+                'public, max-age=2592000, must-revalidate');
+            assert.match(helpers.capCacheControl(fileTools.FILE_CACHE_CONTROL.PUBLIC, NOW + 999, NOW), /no-store/);
         });
 
         it('revalidates expiring files with an ETag and answers 304 without reading storage', async () => {
@@ -192,14 +238,14 @@ describe('file expiry', () => {
                 const response = await request('week.png', { method });
                 assert.equal(response.status, 200, method);
                 assert.equal(response.headers.get('ETag'), etag, method);
-                assert.equal(response.headers.get('Cache-Control'), 'private, max-age=3600', method);
+                assert.match(response.headers.get('Cache-Control'), /^public, max-age=604(799|800), must-revalidate$/, method);
             }
 
             const reads = [];
             const revalidated = await request('week.png', { headers: { 'If-None-Match': etag }, env: r2Env(reads) });
             assert.equal(revalidated.status, 304);
             assert.equal(revalidated.headers.get('ETag'), etag);
-            assert.equal(revalidated.headers.get('Cache-Control'), 'private, max-age=3600');
+            assert.match(revalidated.headers.get('Cache-Control'), /^public, max-age=604(799|800), must-revalidate$/);
             assert.deepEqual(reads, []);
 
             // Once expired, a matching ETag no longer helps
@@ -210,7 +256,10 @@ describe('file expiry', () => {
 
     it('refuses to serve a cached file after its KV record is deleted', async () => {
         const db = createDatabaseAdapter({ img_url: nativeKv() });
-        const route = await loadFunction('functions/file/[[path]].js', { getDatabase: () => db, ...helpers });
+        const route = await loadFunction('functions/file/[[path]].js', {
+            getDatabase: () => db, ...helpers, ...fileTools, ...imageTransform,
+            fetchSecurityConfig: async () => ({ access: { whiteListMode: false } }),
+        });
         const context = createContext('https://test/file/photo.png', { params: { path: 'photo.png' } });
         await db.put('photo.png', '', { metadata: { FileType: 'image/png' } });
         assert.equal(await route.isCachedResponseServable(context), true);
@@ -221,7 +270,7 @@ describe('file expiry', () => {
     describe('cleanup', () => {
         async function loadCleanup(db, env, extra = {}) {
             const index = await loadFunction('functions/utils/indexManager.js', {
-                getDatabase: () => db, checkDatabaseConfig: () => ({ usingD1: false }),
+                getDatabase: () => db,
             });
             const purges = [];
             const deletion = await loadFunction('functions/api/manage/delete/[[path]].js', {
@@ -244,9 +293,9 @@ describe('file expiry', () => {
         }
 
         // Index removal records one operation; fail it to check that nothing is deleted without it
-        function failIndexOperations(db, times = 1) {
-            const put = db.put.bind(db);
-            db.put = async (key, ...args) => {
+        function failIndexOperations(kv, times = 1) {
+            const put = kv.put.bind(kv);
+            kv.put = async (key, ...args) => {
                 if (key.startsWith('manage@index@operation_') && times-- > 0) throw new Error('index unavailable');
                 return put(key, ...args);
             };
@@ -292,7 +341,7 @@ describe('file expiry', () => {
                 assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 1, failed: 0, hasMore: false });
                 assert.deepEqual([...objects.keys()].sort(), ['forever.png', 'later.png']);
                 assert.deepEqual(await service.countExpiredFiles(context.env, NOW), { count: 0, capped: false });
-                // Expiring files never enter shared caches, so cleanup does not need request-bound purges
+                // Cache entries are already stale by the time scheduled cleanup runs.
                 assert.deepEqual(purges, []);
             });
 
@@ -400,8 +449,8 @@ describe('file expiry', () => {
                 await db.put('renewed.png', '', { metadata: { Channel: 'CloudflareR2', ExpiresAt: NOW - HOUR } });
                 await db.put('forever.png', '', { metadata: { Channel: 'CloudflareR2', ExpiresAt: NOW - HOUR } });
                 // Changes land after the due list was read, as during a long cleanup queue
-                const listExpiredFiles = db.listExpiredFiles.bind(db);
-                db.listExpiredFiles = async (...args) => {
+                const listExpiredFiles = db.expiry.list.bind(db.expiry);
+                db.expiry.list = async (...args) => {
                     const rows = await listExpiredFiles(...args);
                     await db.put('renewed.png', '', { metadata: { Channel: 'CloudflareR2', ExpiresAt: NOW + DAY } });
                     await db.put('forever.png', '', { metadata: { Channel: 'CloudflareR2' } });
@@ -473,21 +522,6 @@ describe('file expiry', () => {
                 assert.equal(objects.size, 0);
                 assert.equal(await db.getWithMetadata('broken.png'), null);
             });
-
-            it('deletes nothing when the index cannot be updated and finishes on the next run', async () => {
-                const { db } = await sqliteDatabase();
-                const objects = new Map([['due.png', 'content']]);
-                await db.put('due.png', '', { metadata: { Channel: 'CloudflareR2', ExpiresAt: NOW - HOUR } });
-                failIndexOperations(db);
-                const { service, context } = await loadCleanup(db, r2(objects));
-
-                assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 0, failed: 1, hasMore: false });
-                assert.ok(objects.has('due.png'));
-                assert.notEqual(await db.getWithMetadata('due.png'), null);
-
-                assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 1, failed: 0, hasMore: false });
-                assert.equal(objects.size, 0);
-            });
         });
 
         describe('on KV', () => {
@@ -507,20 +541,36 @@ describe('file expiry', () => {
             }
 
             function markers() {
-                return [...kv.records.keys()].filter(key => key.startsWith(helpers.EXPIRY_MARKER_PREFIX));
+                return [...kv.records.keys()].filter(key => key.startsWith(EXPIRY_MARKER_PREFIX));
             }
+
+            it('deletes nothing when the index cannot be updated and finishes on the next run', async () => {
+                await put('due.png', NOW - HOUR);
+                failIndexOperations(kv);
+                const { service, context } = cleanup;
+
+                assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 0, failed: 1, hasMore: false });
+                assert.ok(objects.has('due.png'));
+                assert.equal((await db.getWithMetadata('due.png')).metadata.ExpiresAt, NOW - HOUR);
+                assert.equal(markers().length, 1);
+
+                assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 1, failed: 0, hasMore: false });
+                assert.equal(objects.size, 0);
+                assert.equal(await db.get('due.png'), null);
+                assert.equal(markers().length, 0);
+            });
 
             it('writes one marker per expiring file record and none for permanent files or settings', async () => {
                 await put('due.png', NOW - 1);
                 await db.put('forever.png', '', { metadata: { Channel: 'CloudflareR2' } });
                 await db.put('manage@sysConfig@others', '{}', { metadata: { ExpiresAt: NOW } });
-                assert.deepEqual(markers(), [helpers.buildExpiryMarkerKey(NOW - 1, 'due.png')]);
+                assert.deepEqual(markers(), [buildExpiryMarkerKey(NOW - 1, 'due.png')]);
             });
 
             it('writes the marker before the record, so a failed marker write leaves no untracked file', async () => {
                 const write = kv.put.bind(kv);
                 kv.put = async (key, ...args) => {
-                    if (key.startsWith(helpers.EXPIRY_MARKER_PREFIX)) throw new Error('kv write failed');
+                    if (key.startsWith(EXPIRY_MARKER_PREFIX)) throw new Error('kv write failed');
                     return write(key, ...args);
                 };
                 await assert.rejects(put('photo.png', NOW + DAY), /kv write failed/);
@@ -539,8 +589,8 @@ describe('file expiry', () => {
                 assert.equal(kv.records.has('due.png'), false);
                 assert.equal(objects.has('due.png'), false);
                 assert.deepEqual(markers(), [
-                    helpers.buildExpiryMarkerKey(NOW - 60 * 1000, 'recent.png'),
-                    helpers.buildExpiryMarkerKey(NOW + HOUR, 'later.png'),
+                    buildExpiryMarkerKey(NOW - 60 * 1000, 'recent.png'),
+                    buildExpiryMarkerKey(NOW + HOUR, 'later.png'),
                 ]);
                 assert.deepEqual(await indexedIds(index, context), ['later.png', 'recent.png']);
             });
@@ -556,7 +606,7 @@ describe('file expiry', () => {
                 assert.deepEqual(await cleanup.service.cleanupExpiredFiles(cleanup.context, { now: NOW }), { deleted: 0, failed: 0, hasMore: false });
                 assert.ok(objects.has('kept.png') && objects.has('extended.png'));
                 // The extension gets a marker at its new time even if the edit path missed it
-                assert.deepEqual(markers(), [helpers.buildExpiryMarkerKey(NOW + DAY, 'extended.png')]);
+                assert.deepEqual(markers(), [buildExpiryMarkerKey(NOW + DAY, 'extended.png')]);
             });
 
             it('still removes deleted files from the index when deleting their marker fails, and retries the marker', async () => {
@@ -566,7 +616,7 @@ describe('file expiry', () => {
                 const remove = db.delete.bind(db);
                 let failMarker = true;
                 db.delete = async key => {
-                    if (key.startsWith(helpers.EXPIRY_MARKER_PREFIX) && failMarker) { failMarker = false; throw new Error('kv unavailable'); }
+                    if (key.startsWith(EXPIRY_MARKER_PREFIX) && failMarker) { failMarker = false; throw new Error('kv unavailable'); }
                     return remove(key);
                 };
 
@@ -593,8 +643,8 @@ describe('file expiry', () => {
                 assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW, limit: 1 }), { deleted: 0, failed: 1, hasMore: true });
                 const retry = NOW + service.CLEANUP_RETRY_MS;
                 assert.deepEqual(markers(), [
-                    helpers.buildExpiryMarkerKey(NOW - HOUR, 'fine.png'),
-                    helpers.buildExpiryMarkerKey(retry, 'broken.png'),
+                    buildExpiryMarkerKey(NOW - HOUR, 'fine.png'),
+                    buildExpiryMarkerKey(retry, 'broken.png'),
                 ]);
                 assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW, limit: 1 }), { deleted: 1, failed: 0, hasMore: true });
 
@@ -676,7 +726,7 @@ describe('file expiry', () => {
     describe('management', () => {
         async function metadataRoute(usingKV = false) {
             const fixture = await managementFixture();
-            const db = usingKV ? createDatabaseAdapter({ img_url: fixture.db }) : fixture.db;
+            const db = createDatabaseAdapter({ img_url: fixture.db });
             if (usingKV) {
                 const seed = fixture.seed;
                 fixture.seed = async files => {
@@ -703,20 +753,20 @@ describe('file expiry', () => {
 
         it('lets administrators change or clear the expiry and keeps KV markers in step', async () => {
             const { fixture, patch } = await metadataRoute(true);
-            const markers = () => [...fixture.db.records.keys()].filter(key => key.startsWith(helpers.EXPIRY_MARKER_PREFIX));
+            const markers = () => [...fixture.db.records.keys()].filter(key => key.startsWith(EXPIRY_MARKER_PREFIX));
             const soon = Date.now() + HOUR;
             await fixture.seed([{ id: 'photo.png', metadata: { Channel: 'CloudflareR2', ExpiresAt: soon } }]);
-            assert.deepEqual(markers(), [helpers.buildExpiryMarkerKey(soon, 'photo.png')]);
+            assert.deepEqual(markers(), [buildExpiryMarkerKey(soon, 'photo.png')]);
 
             const later = Date.now() + DAY;
             assert.equal((await patch({ ExpiresAt: later })).status, 200);
             assert.equal((await fixture.db.getWithMetadata('photo.png')).metadata.ExpiresAt, later);
-            assert.deepEqual(markers(), [helpers.buildExpiryMarkerKey(later, 'photo.png')]);
+            assert.deepEqual(markers(), [buildExpiryMarkerKey(later, 'photo.png')]);
             assert.equal((await patch({ ExpiresAt: later, FileName: 'renamed.png' })).status, 200);
             assert.equal((await patch({ FileType: 'image/png' })).status, 200);
-            assert.deepEqual(markers(), [helpers.buildExpiryMarkerKey(later, 'photo.png')]);
+            assert.deepEqual(markers(), [buildExpiryMarkerKey(later, 'photo.png')]);
             assert.equal((await patch({ ExpiresAt: soon })).status, 200);
-            assert.deepEqual(markers(), [helpers.buildExpiryMarkerKey(soon, 'photo.png')]);
+            assert.deepEqual(markers(), [buildExpiryMarkerKey(soon, 'photo.png')]);
             assert.equal((await patch({ ExpiresAt: null })).status, 200);
             assert.equal('ExpiresAt' in (await fixture.db.getWithMetadata('photo.png')).metadata, false);
             assert.deepEqual(markers(), []);
@@ -735,14 +785,14 @@ describe('file expiry', () => {
                 await fixture.seed([{ id: 'photo.png', metadata: { Channel: 'CloudflareR2', ExpiresAt: soon } }]);
                 const write = fixture.db.put.bind(fixture.db);
                 fixture.db.put = async (key, ...args) => {
-                    if (key === (failedWrite === 'marker' ? helpers.buildExpiryMarkerKey(later, 'photo.png') : 'photo.png')) {
+                    if (key === (failedWrite === 'marker' ? buildExpiryMarkerKey(later, 'photo.png') : 'photo.png')) {
                         throw new Error('kv write failed');
                     }
                     return write(key, ...args);
                 };
                 assert.equal((await patch({ ExpiresAt: later })).status, 500);
                 assert.equal((await fixture.db.getWithMetadata('photo.png')).metadata.ExpiresAt, soon);
-                assert.ok(fixture.db.records.has(helpers.buildExpiryMarkerKey(soon, 'photo.png')));
+                assert.ok(fixture.db.records.has(buildExpiryMarkerKey(soon, 'photo.png')));
             }
         });
 
@@ -750,7 +800,7 @@ describe('file expiry', () => {
             const { fixture, patch } = await metadataRoute(true);
             const soon = Date.now() + HOUR;
             await fixture.seed([{ id: 'photo.png', metadata: { Channel: 'CloudflareR2', ExpiresAt: soon } }]);
-            const oldMarker = helpers.buildExpiryMarkerKey(soon, 'photo.png');
+            const oldMarker = buildExpiryMarkerKey(soon, 'photo.png');
             const remove = fixture.db.delete.bind(fixture.db);
             fixture.db.delete = async key => {
                 if (key === oldMarker) throw new Error('kv delete failed');
@@ -803,7 +853,7 @@ describe('file expiry', () => {
                 env: fixture.env, params: { path: encodeURIComponent('album,photo.png') },
             });
             assert.equal((await move.onRequest(ctx)).status, 200);
-            assert.ok(fixture.db.records.has(helpers.buildExpiryMarkerKey(NOW, 'archive/photo.png')));
+            assert.ok(fixture.db.records.has(buildExpiryMarkerKey(NOW, 'archive/photo.png')));
         });
 
         it('keeps the internal cleanup retry time out of management views and backups', async () => {
@@ -816,9 +866,9 @@ describe('file expiry', () => {
         it('leaves expiry markers out of settings backups', async () => {
             const db = memoryDatabase();
             await db.put('manage@sysConfig@upload', '{}');
-            await db.put(helpers.buildExpiryMarkerKey(NOW, 'photo.png'), '');
-            const route = await loadFunction('functions/api/manage/batch/settings.js', { getDatabase: () => db });
-            const response = await route.onRequestGet(createContext('https://test/api/manage/batch/settings'));
+            await db.put(buildExpiryMarkerKey(NOW, 'photo.png'), '');
+            const route = await import('../functions/api/manage/batch/settings.js');
+            const response = await route.onRequestGet(createContext('https://test/api/manage/batch/settings', { env: { img_url: db } }));
             assert.deepEqual(Object.keys((await response.json()).settings), ['sysConfig@upload']);
         });
     });
@@ -828,9 +878,8 @@ describe('file expiry', () => {
             const seen = [];
             const service = await loadFunction('functions/utils/fileExpiryService.js', {
                 ...helpers,
-                getDatabase: env => { seen.push(env.SERVER_RUNTIME); return { listExpiredFiles: async () => [] }; },
+                getDatabase: env => { seen.push(env.SERVER_RUNTIME); return { expiry: { requestsPerFile: 3, list: async () => [] } }; },
                 fetchUploadConfig: async () => ({ fileExpiry: enabledConfig() }),
-                batchRemoveFilesFromIndex: async () => ({ success: true }),
                 deleteStoredFile: async () => {},
                 ...overrides,
             });
@@ -845,6 +894,7 @@ describe('file expiry', () => {
                 const { onRequest: rootMiddleware } = await import('../functions/_middleware.js');
                 const tasks = [];
                 const context = {
+                    request: new Request('https://test/api/manage/list'),
                     env: { SERVER_RUNTIME: 'node' }, data,
                     waitUntil: promise => tasks.push(promise),
                     next: async () => { service.maybeCleanupExpiredFiles(context); return new Response('ok'); },
@@ -855,24 +905,53 @@ describe('file expiry', () => {
             });
         }
 
+        it('uses the same UTC cron schedule as the Worker trigger', async () => {
+            const { startMaintenanceTimer } = await import('../deploy/server/maintenance.js');
+            const now = () => new Date('2026-01-01T00:00:00Z');
+            const delays = [];
+            const schedule = (fn, ms) => delays.push([fn, ms]);
+            for (const cronExpression of ['0 0 * * 1', '0 0 * * 7', '0 0 * * MON', '0 0 29 2 *']) {
+                startMaintenanceTimer({ cronExpression, now, schedule });
+            }
+            assert.deepEqual(delays.slice(0, 3).map(([, ms]) => ms / 86_400_000), [3, 2, 4]);
+            assert.equal(delays[3][1], 2_147_483_647);
+            delays[3][0]();
+            assert.equal(delays[4][1], 2_147_483_647);
+            assert.equal(startMaintenanceTimer({ cronExpression: '0 0 31 2 *', now, schedule }), null);
+        });
+
         it('runs the Docker timer through the node background entry', async () => {
-            const { startExpiryCleanupTimer } = await import('../deploy/server/expiryCleanup.js');
+            const { startMaintenanceTimer } = await import('../deploy/server/maintenance.js');
             const calls = [];
-            let scheduled;
-            const runOnce = startExpiryCleanupTimer({
-                runExpiryCleanupJob: async (env, runtime, waitUntil, options) => {
+            const scheduled = [];
+            const runOnce = startMaintenanceTimer({
+                runMaintenanceJob: async (env, runtime, options) => {
                     calls.push([env.marker, runtime, options.limit]);
-                    return { deleted: 0, failed: 0, hasMore: false };
+                    return { expiry: { deleted: 0, failed: 0, hasMore: false } };
                 },
                 createEnv: () => ({ marker: 'docker-env', SERVER_RUNTIME: 'pages' }),
-                intervalMinutes: 10,
-                schedule: (fn, ms) => { scheduled = [fn, ms]; },
+                cronExpression: '*/10 * * * *',
+                intervalMinutes: '90',
+                now: () => new Date('2026-01-01T00:00:00.000Z'),
+                schedule: (fn, ms) => { scheduled.push([fn, ms]); },
             });
-            assert.equal(scheduled[1], 10 * 60 * 1000);
-            await scheduled[0]();
+            assert.equal(scheduled[0][1], 10 * 60 * 1000);
+            await scheduled[0][0]();
             await runOnce();
             assert.deepEqual(calls, [['docker-env', 'node', 100], ['docker-env', 'node', 100]]);
-            assert.equal(startExpiryCleanupTimer({ intervalMinutes: 0, schedule: () => assert.fail('disabled') }), null);
+            const schedule = () => assert.fail('disabled');
+            assert.equal(startMaintenanceTimer({ cronExpression: 'off', intervalMinutes: '90', schedule }), null);
+            assert.equal(startMaintenanceTimer({ intervalMinutes: '0', schedule }), null);
+            startMaintenanceTimer({ intervalMinutes: '90', schedule: (fn, ms) => scheduled.push([fn, ms]) });
+            assert.equal(scheduled.at(-1)[1], 90 * 60_000);
+            for (const env of [{}, { cronExpression: '', intervalMinutes: '' }]) {
+                startMaintenanceTimer({
+                    ...env,
+                    now: () => new Date('2026-01-01T00:07:00Z'),
+                    schedule: (fn, ms) => scheduled.push([fn, ms]),
+                });
+                assert.equal(scheduled.at(-1)[1], 23 * 60_000);
+            }
         });
     });
 });

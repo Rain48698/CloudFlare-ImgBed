@@ -2,7 +2,9 @@
  * 渠道配置匹配工具
  * 负责从当前上传配置中定位历史文件 metadata 对应的渠道配置
  */
+import { usesS3Storage } from '../storage/storageRouting.js';
 import { getUploadConfig } from '../../api/manage/sysConfig/upload.js';
+import { FileDatabaseError } from '../database/errors.js';
 
 // 旧 metadata 中可能保存过渠道身份字段，按强匹配到弱匹配依次尝试
 const CHANNEL_IDENTITY_RULES = {
@@ -70,11 +72,12 @@ const BOOLEAN_IDENTITY_FIELDS = new Set([
 
 /* ========== 主要函数 ========== */
 
-// 加载上传渠道配置，失败时返回 null 并记录上下文
-export async function loadChannelConfig(db, env, logContext = 'channel config') {
+// 删除时必须区分配置读取失败与渠道确实不存在，避免误开放强制删除。
+export async function loadChannelConfig(db, env, logContext = 'channel config', strict = false) {
   try {
     return await getUploadConfig(db, env);
   } catch (error) {
+    if (strict) throw new FileDatabaseError(error, 'DATABASE_READ');
     console.warn(`Failed to load upload config for ${logContext}:`, error.message);
     return null;
   }
@@ -84,7 +87,12 @@ export async function loadChannelConfig(db, env, logContext = 'channel config') 
 export function findConfiguredChannel(uploadConfig, groupName, metadata = {}) {
   if (!uploadConfig) return null;
 
-  const channels = uploadConfig[groupName]?.channels || [];
+  let channels = uploadConfig[groupName]?.channels || [];
+  if (groupName === 'huggingface') {
+    // 旧文件可能只记录了仓库名，同名的 Bucket 不能参与 Dataset 匹配。
+    const bucket = usesS3Storage(metadata);
+    channels = channels.filter(channel => (channel.storageType === 'bucket') === bucket);
+  }
   // 优先使用当前版本写入的渠道名，避免多渠道配置相似时误匹配
   if (metadata?.ChannelName) {
     const namedChannel = channels.find((channel) => channel.name === metadata.ChannelName);

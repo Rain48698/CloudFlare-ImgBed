@@ -1,10 +1,12 @@
+import { hfBucketAsS3 } from '../utils/storage/storageRouting.js';
 import { fetchSecurityConfig } from "../utils/sysConfig";
 import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../utils/purgeCache";
-import { addFileToIndex } from "../utils/indexManager.js";
+import { fileSaves } from '../utils/database/fileChanges.js';
 import { getDatabase } from '../utils/databaseAdapter.js';
+import { fileDatabaseOperation } from '../utils/database/errors.js';
 import { resolveFileExt } from '../utils/mimeTypes.js';
 import { isUploadFormatAllowed } from '../utils/uploadFormat.js';
-import { autoTagUploadedFile } from '../utils/ai/uploadTags.js';
+import { analyzeUploadedImage } from '../utils/ai/uploadAnalysis.js';
 export { isExtValid, resolveFileExt } from '../utils/mimeTypes.js';
 
 // 统一的响应创建函数
@@ -22,6 +24,26 @@ export function createResponse(body, options = {}) {
             ...defaultHeaders,
             ...options.headers
         }
+    });
+}
+
+export async function saveUploadRecord(db, fileId, metadata, value = '') {
+    const changes = fileSaves(db);
+    await fileDatabaseOperation('DATABASE_WRITE', () => changes.save(fileId, value, metadata));
+    return changes;
+}
+
+export function uploadDatabaseError(error) {
+    const { operation, code } = error;
+    console.error('Upload database error:', operation, code, error.cause?.message);
+    const messages = {
+        DATABASE_READ: 'Failed to read upload settings or file records.',
+        DATABASE_WRITE: 'Could not confirm that the file record was saved.',
+        DATABASE_LABEL: 'File record saved, but the moderation result could not be saved.',
+        FILE_CHANGED: 'File changed during moderation.',
+    };
+    return createResponse(JSON.stringify({ error: messages[operation], code, operation, retryable: false }), {
+        status: 500, headers: { 'Content-Type': 'application/json' }
     });
 }
 
@@ -51,22 +73,22 @@ export function generateShortId(length = 8) {
     return result;
 }
 
+export async function getUploadIpMetadata(ip, securityConfig) {
+    const { recordUploadIp, ipQuery } = securityConfig.upload;
+    if (!recordUploadIp || !ip) return {};
+
+    const metadata = { UploadIP: ip };
+    if (ipQuery?.enabled && ipQuery.channel === 'customApi') {
+        metadata.UploadAddress = await queryIpLocation(ip, ipQuery.customApi);
+    }
+    return metadata;
+}
+
 const UNKNOWN_IP_ADDRESS = '未知';
 
-// 获取IP地址
-export async function getIPAddress(env, ip, securityConfig = null) {
-    if (!env || !ip) return UNKNOWN_IP_ADDRESS;
-
+async function queryIpLocation(ip, customApi) {
     try {
-        const config = securityConfig || await fetchSecurityConfig(env);
-        const ipQuery = config?.upload?.ipQuery;
-
-        if (!ipQuery?.enabled || ipQuery.channel !== 'customApi') {
-            return UNKNOWN_IP_ADDRESS;
-        }
-
-        const customApi = ipQuery.customApi || {};
-        if (!customApi.url) {
+        if (!customApi?.url) {
             return UNKNOWN_IP_ADDRESS;
         }
 
@@ -358,14 +380,14 @@ export async function moderateContent(env, url) {
 }
 
 // 清除CDN缓存
-export async function purgeCDNCache(env, cdnUrl, url, normalizedFolder) {
+export async function purgeCDNCache(env, fileId, url, normalizedFolder) {
     if (env.dev_mode === 'true') {
         return;
     }
 
     // 清除CDN缓存
     try {
-        await purgeCFCache(env, cdnUrl);
+        await purgeCFCache(env, url.origin, fileId);
     } catch (error) {
         console.error('Failed to clear CDN cache:', error);
     }
@@ -375,20 +397,18 @@ export async function purgeCDNCache(env, cdnUrl, url, normalizedFolder) {
     await purgePublicFileListCache(url.origin, normalizedFolder);
 }
 
-// 结束上传：清除缓存，维护索引
-export async function endUpload(context, fileId, metadata) {
+// 站内审核可能再次更新标签，在审核结束后同步最终元数据。
+export async function endUpload(context, fileId, metadata, changes) {
     const { env, url } = context;
 
+    await changes.flush();
+
     // 清除CDN缓存
-    const cdnUrl = `https://${url.hostname}/file/${fileId}`;
     const normalizedFolder = sanitizeUploadFolder(url.searchParams.get('uploadFolder') || '');
-    await purgeCDNCache(env, cdnUrl, url, normalizedFolder);
+    await purgeCDNCache(env, fileId, url, normalizedFolder);
 
-    // 更新文件索引（索引更新时会自动计算容量统计）
-    await addFileToIndex(context, fileId, metadata);
-
-    // 自动标签属于上传后的后台增强任务，任何失败都不得改变上传结果。
-    await autoTagUploadedFile(context, fileId, metadata);
+    // 上传成功后在后台生成标签和图片描述。
+    await analyzeUploadedImage(context, fileId, metadata);
 }
 
 // 从 request 中解析 ip 地址
@@ -503,6 +523,34 @@ export async function buildUniqueFileId(context, fileName, fileType = 'applicati
             throw new Error('无法生成唯一的文件ID');
         }
     }
+}
+
+export function selectUploadChannel(settings, name, { allowFallback = false } = {}) {
+    const { channels, loadBalance } = settings;
+    if (name) {
+        const selected = channels.find(channel => channel.name === name);
+        if (selected || !allowFallback) return selected;
+    }
+    return loadBalance?.enabled ? channels[Math.floor(Math.random() * channels.length)] : channels[0];
+}
+
+// 分块会话固定 HF 渠道，避免负载均衡或切换上传偏好导致后续分块写到另一个桶。
+export function bindChunkChannel(context, session) {
+    if (session.uploadChannel === 'huggingface') {
+        const channel = context.uploadConfig.huggingface.channels.find(item => item.name === session.channelName);
+        if (channel?.storageType !== 'bucket') throw new Error('Hugging Face bucket is unavailable.');
+        context.hfBucket = hfBucketAsS3(channel);
+        return 's3';
+    }
+    context.specifiedChannelName = context.url.searchParams.get('channelName') || session.channelName || '';
+    return context.url.searchParams.get('uploadChannel') || session.uploadChannel || 'telegram';
+}
+
+export function multipartS3Channel(context, uploadId) {
+    if (context.hfBucket) return context.hfBucket;
+    const { channels, loadBalance } = context.uploadConfig.s3;
+    return channels.find(channel => channel.name === context.specifiedChannelName)
+        || selectConsistentChannel(channels, uploadId, loadBalance.enabled);
 }
 
 // 基于uploadId的一致性渠道选择

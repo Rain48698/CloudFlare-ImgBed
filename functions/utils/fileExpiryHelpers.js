@@ -8,17 +8,10 @@
 // 表示永久的可选项
 export const EXPIRE_FOREVER = 'forever';
 
-// KV 存储下的到期标记键前缀，D1 / SQLite 使用表达式索引，不写标记
-export const EXPIRY_MARKER_PREFIX = 'manage@expiry@';
-
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const MAX_EXPIRE_MS = 3650 * DAY_MS;
 const MAX_EXPIRE_OPTIONS = 20;
-// 时间戳补零到 13 位，保证标记键按字典序排列即按到期时间排列
-const MARKER_TIME_WIDTH = 13;
-// 带有效期的文件浏览器最多缓存 1 小时，到期时间被提前后最迟 1 小时生效
-export const MAX_EXPIRING_CACHE_SECONDS = 3600;
 
 export const DEFAULT_FILE_EXPIRY_CONFIG = {
     enabled: false,
@@ -146,10 +139,7 @@ export function isExpired(metadata, now = Date.now()) {
     return expiresAt !== null && expiresAt <= now;
 }
 
-/**
- * 带有效期的文件只允许浏览器私有缓存，缓存时长不超过剩余有效时间和 1 小时
- * 不进入 Worker / CDN 共享缓存；浏览器缓存过期后凭 ETag 向服务端确认，见 buildExpiringFileEtag
- */
+// 沿用文件的公开或私有策略，过期后必须重新验证，不能用过期副本兜底。
 export function capCacheControl(cacheControl, expiresAt, now = Date.now()) {
     if (!cacheControl || expiresAt === null || expiresAt === undefined) {
         return cacheControl;
@@ -158,10 +148,10 @@ export function capCacheControl(cacheControl, expiresAt, now = Date.now()) {
     if (!match) {
         return cacheControl;
     }
-    const remaining = Math.max(0, Math.floor((expiresAt - now) / 1000));
-    return cacheControl
-        .replace(/\bpublic\b/, 'private')
-        .replace(match[0], `max-age=${Math.min(remaining, Number(match[1]), MAX_EXPIRING_CACHE_SECONDS)}`);
+    const remaining = Math.floor((expiresAt - now) / 1000);
+    if (remaining <= 0) return 'private, no-store, max-age=0';
+    const ttl = Math.min(remaining, Number(match[1]));
+    return cacheControl.replace(match[0], `max-age=${ttl}`) + ', must-revalidate';
 }
 
 /**
@@ -190,26 +180,7 @@ export function etagMatches(ifNoneMatch, etag) {
     });
 }
 
-export function buildExpiryMarkerKey(expiresAt, fileId) {
-    return `${EXPIRY_MARKER_PREFIX}${String(expiresAt).padStart(MARKER_TIME_WIDTH, '0')}@${fileId}`;
-}
-
-// 解析到期标记键，格式不符时返回 null
-export function parseExpiryMarkerKey(key) {
-    if (!key.startsWith(EXPIRY_MARKER_PREFIX)) {
-        return null;
-    }
-    const rest = key.slice(EXPIRY_MARKER_PREFIX.length);
-    const separator = rest.indexOf('@');
-    const expiresAt = Number(rest.slice(0, separator));
-    const fileId = rest.slice(separator + 1);
-    if (separator !== MARKER_TIME_WIDTH || !Number.isFinite(expiresAt) || !fileId) {
-        return null;
-    }
-    return { expiresAt, fileId };
-}
-
-// Workers 免费计划每次调用最多 50 个子请求（KV / D1 / R2 / fetch / Cache API 都计入），留出余量
+// 为一次清理中的数据库操作和存储端请求预留余量
 const DEFAULT_SUBREQUEST_BUDGET = 45;
 // 每次清理的固定开销：查询到期文件、记录一次索引操作
 export const FIXED_SUBREQUESTS = 3;

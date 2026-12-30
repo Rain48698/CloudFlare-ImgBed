@@ -2,6 +2,7 @@ import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { hashPassword, isHashed } from '../../../utils/auth/passwordHash.js';
 import { destroySessionsByAuthType } from '../../../utils/auth/sessionManager.js';
 import { normalizeSessionMaxAgeDays } from '../../../utils/auth/sessionConfig.js';
+import { purgeFileAccessCache } from '../../../utils/purgeCache.js';
 
 export async function onRequest(context) {
     // 安全设置相关，GET方法读取设置，POST方法保存设置
@@ -47,7 +48,15 @@ export async function onRequest(context) {
         const newSettings = body
 
         // 覆盖设置，apiTokens不在这里修改
-        settings.upload = newSettings.upload || settings.upload
+        if (newSettings.upload) {
+            // 旧版管理页面保存其他设置时不会提交 IP 记录开关。
+            const { recordUploadIp = settings.upload.recordUploadIp } = newSettings.upload
+            if (typeof recordUploadIp !== 'boolean') {
+                return new Response('Invalid recordUploadIp setting', { status: 400 })
+            }
+            settings.upload = { ...settings.upload, ...newSettings.upload, recordUploadIp }
+        }
+        const previousAccess = settings.access
         settings.access = newSettings.access || settings.access
         settings.access.userSessionMaxAge = normalizeSessionMaxAgeDays(settings.access.userSessionMaxAge)
         settings.access.adminSessionMaxAge = normalizeSessionMaxAgeDays(settings.access.adminSessionMaxAge)
@@ -115,6 +124,11 @@ export async function onRequest(context) {
 
         // 写入数据库
         await db.put('manage@sysConfig@security', JSON.stringify(settings))
+        const filePolicyChanged = ['allowedDomains', 'whiteListMode', 'imageTransformEnabled', 'imageTransformAllowedSizes']
+            .some(key => previousAccess[key] !== settings.access[key]);
+        if (filePolicyChanged) {
+            await purgeFileAccessCache(env, new URL(request.url).hostname);
+        }
 
         // 密码变更后清除对应类型的所有会话
         if (userPasswordChanged) {
@@ -159,6 +173,7 @@ export async function getSecurityConfig(db, env) {
     // 上传管理
     const kvUpload = settingsKV.upload || {}
     const upload = {
+        recordUploadIp: kvUpload.recordUploadIp ?? true,
         moderate: {
             enabled: kvUpload.moderate?.enabled ?? false,
             channel: kvUpload.moderate?.channel || 'moderatecontent.com', // [moderatecontent.com, nsfwjs]

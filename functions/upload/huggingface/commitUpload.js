@@ -1,3 +1,4 @@
+import { FileDatabaseError, fileDatabaseOperation } from '../../utils/database/errors.js';
 /**
  * HuggingFace 大文件提交 API
  * 
@@ -6,9 +7,9 @@
 
 import { HuggingFaceAPI } from '../../utils/storage/huggingfaceAPI.js';
 import { resolveFileType } from '../../utils/mimeTypes.js';
-import { fetchPageConfig, fetchUploadConfig } from '../../utils/sysConfig.js';
+import { fetchPageConfig, fetchSecurityConfig, fetchUploadConfig } from '../../utils/sysConfig.js';
 import { getDatabase } from '../../utils/databaseAdapter.js';
-import { moderateContent, endUpload, getUploadIp, getIPAddress, sanitizeUploadFolder, createResponse, checkUploadFormat } from '../uploadTools.js';
+import { saveUploadRecord, uploadDatabaseError, moderateContent, endUpload, getUploadIp, getUploadIpMetadata, isBlockedUploadIp, sanitizeUploadFolder, createResponse, checkUploadFormat } from '../uploadTools.js';
 import { userAuthCheck, UnauthorizedResponse } from '../../utils/auth/userAuth.js';
 import { resolveUploadExpiry } from '../../utils/fileExpiryService.js';
 
@@ -21,6 +22,14 @@ export async function onRequestPost(context) {
         const requiredPermission = 'upload';
         if (!await userAuthCheck(env, url, request, requiredPermission)) {
             return UnauthorizedResponse('Unauthorized');
+        }
+
+        const uploadIp = getUploadIp(request);
+        if (await isBlockedUploadIp(env, uploadIp)) {
+            return createResponse(JSON.stringify({ error: 'IP blocked' }), {
+                status: 403,
+                headers: { 'Content-Type': 'application/json' }
+            });
         }
 
         const body = await request.json();
@@ -47,12 +56,14 @@ export async function onRequestPost(context) {
         }
 
         // 获取 HuggingFace 配置
-        const uploadConfig = await fetchUploadConfig(env);
+        const uploadConfig = await fileDatabaseOperation('DATABASE_READ', () => fetchUploadConfig(env, null, { throwOnError: true }));
         const formatError = checkUploadFormat(fileName || fullId, uploadConfig);
         if (formatError) return formatError;
+        // LFS 请求只允许绑定 Dataset，避免同组的存储桶被当作同名数据集。
         const hfSettings = uploadConfig.huggingface;
+        const datasets = hfSettings.channels.filter(channel => channel.storageType !== 'bucket');
 
-        if (!hfSettings || !hfSettings.channels || hfSettings.channels.length === 0) {
+        if (!datasets.length) {
             return createResponse(JSON.stringify({ error: 'No HuggingFace channel configured' }), {
                 status: 400,
                 headers: { 'Content-Type': 'application/json' }
@@ -62,10 +73,9 @@ export async function onRequestPost(context) {
         // 选择渠道
         let hfChannel;
         if (channelName) {
-            hfChannel = hfSettings.channels.find(c => c.name === channelName);
-        }
-        if (!hfChannel) {
-            hfChannel = hfSettings.channels[0];
+            hfChannel = datasets.find(c => c.name === channelName);
+        } else {
+            hfChannel = datasets[0];
         }
 
         if (!hfChannel || !hfChannel.token || !hfChannel.repo) {
@@ -104,11 +114,8 @@ export async function onRequestPost(context) {
         const dirParts = fullId.split('/').slice(0, -1).join('/');
         const normalizedDirectory = dirParts === '' ? '' : dirParts + '/';
 
-        // 获取上传IP和地址
-        const uploadIp = getUploadIp(request) || '';
-        const uploadAddress = await getIPAddress(env, uploadIp);
-
         // 构建 metadata
+        const securityConfig = context.data?.securityConfig ?? await fetchSecurityConfig(env);
         const metadata = {
             FileName: fileName || fullId,
             FileType: resolveFileType(fileName || fullId, fileType),
@@ -116,8 +123,7 @@ export async function onRequestPost(context) {
             ChannelName: hfChannel.name || "HuggingFace_env",
             FileSize: (fileSize / 1024 / 1024).toFixed(2),
             FileSizeBytes: fileSize,
-            UploadIP: uploadIp,
-            UploadAddress: uploadAddress,
+            ...await getUploadIpMetadata(uploadIp, securityConfig),
             ListType: "None",
             HfFilePath: filePath,
             TimeStamp: Date.now(),
@@ -141,7 +147,7 @@ export async function onRequestPost(context) {
 
         // 写入数据库
         const db = getDatabase(env);
-        await db.put(fullId, "", { metadata });
+        const changes = await saveUploadRecord(db, fullId, metadata);
 
         // 结束上传（更新索引等）
         const uploadContext = {
@@ -151,7 +157,7 @@ export async function onRequestPost(context) {
             url,
             request
         };
-        waitUntil(endUpload(uploadContext, fullId, metadata));
+        waitUntil(endUpload(uploadContext, fullId, metadata, changes));
 
         // 返回成功响应
         const returnLink = `/file/${fullId}`;
@@ -179,6 +185,7 @@ export async function onRequestPost(context) {
         });
 
     } catch (error) {
+        if (error instanceof FileDatabaseError) return uploadDatabaseError(error);
         console.error('commitUpload error:', error.message);
         return createResponse(JSON.stringify({ error: error.message }), {
             status: 500,
