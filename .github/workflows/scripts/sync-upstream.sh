@@ -256,4 +256,33 @@ git_fallback_sync() {
   git fetch --no-tags sync-upstream \
     "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/sync-upstream/${UPSTREAM_BRANCH}"
 
-  premerge="$
+  premerge="$(git rev-parse HEAD)"
+  if git merge-base --is-ancestor "refs/remotes/sync-upstream/${UPSTREAM_BRANCH}" HEAD; then
+    echo "[info] target branch already contains all upstream commits"
+    MERGE_TYPE="none"
+    finish "git (up to date)"
+  fi
+
+  if [[ -z "${SYNC_TOKEN:-}" ]]; then
+    squash_sync "$push_token"
+    return
+  fi
+
+  if ! git merge --no-edit --no-ff "refs/remotes/sync-upstream/${UPSTREAM_BRANCH}"; then
+    resolve_workflow_conflicts_as_ours || exit 1
+    git commit -q --no-verify -m "Merge upstream ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (workflow conflicts kept local)" || true
+  fi
+
+  if [[ "$(git rev-parse HEAD)" == "$premerge" ]]; then
+    echo "[info] nothing to apply"
+    MERGE_TYPE="none"
+    finish "git (nothing to apply)"
+  fi
+
+  MERGE_TYPE="merge"
+  push_head "$push_token"
+  SYNCED="true"
+  finish "git merge + push"
+}
+
+try_api_sync || git_fallback_sync
